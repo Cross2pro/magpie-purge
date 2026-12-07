@@ -988,6 +988,47 @@
     host.replaceChildren(...rows.slice(0, 24).map((r) => el('li', {}, el('strong', { text: r.name }), `：${r.reason}`)))
   }
 
+  /** renderInspect 画「请求观测」：最近若干条请求/回复记录，命中关键字的打标。 */
+  function renderInspect() {
+    const host = $('inspect-list')
+    const fold = $('inspect-fold')
+    if (!host || !fold) return
+    const records = Array.isArray(catalog?.inspect?.records) ? catalog.inspect.records : []
+    const enabled = catalog?.inspectEnabled === true || options.inspect?.enabled === true
+    const hits = records.filter((r) => Array.isArray(r?.matches) && r.matches.length).length
+    const badge = $('inspect-count')
+    const hitBadge = $('inspect-hit-count')
+    if (badge) badge.textContent = records.length ? `${records.length}` : ''
+    if (hitBadge) {
+      hitBadge.hidden = hits === 0
+      hitBadge.textContent = hits ? `${hits} 命中` : ''
+    }
+    // 没开启且没记录就整块收起来：观测是显式开启的功能，不开就不占版面。
+    fold.hidden = !enabled && records.length === 0
+    if (!records.length) {
+      host.replaceChildren()
+      if (enabled) {
+        host.replaceChildren(el('li', { class: 'inspect-empty' }, '已开启，等下一次请求经过网关就会有记录。'))
+      }
+      return
+    }
+    host.replaceChildren(...records.slice(0, 12).map((r) => {
+      const side = r.side === 'response' ? '回复' : '请求'
+      const inj = r.side === 'request'
+        ? (r.injected === true ? '已注入' : r.injected === 'deferred' ? '待注入' : '未注入')
+        : ''
+      const matches = Array.isArray(r.matches) && r.matches.length ? ` · 命中 ${r.matches.join('、')}` : ''
+      const text = String(r.request ?? r.response ?? '').replace(/\s+/g, ' ').trim()
+      return el('li', { class: Array.isArray(r.matches) && r.matches.length ? 'inspect-hit' : '' },
+        el('div', { class: 'inspect-meta' },
+          el('strong', { text: `${fmtTime(r.at)} · ${side}${inj ? `（${inj}）` : ''}` }),
+          el('span', { text: ` ${r.agent || '—'} · ${r.model || '—'}${matches}` }),
+        ),
+        text ? el('div', { class: 'inspect-preview', text: text.slice(0, 260) }) : null,
+      )
+    }))
+  }
+
   function currentRouting() {
     const rawRouting = options.routing && typeof options.routing === 'object' ? options.routing : {}
     return globalThis.PurgeRoutingLogic?.normalizeRouting
@@ -1206,6 +1247,69 @@
       refusalBtn.textContent = refusalOn ? '已开启' : '已关闭'
     }
 
+    // 请求观测（inspect）：开关、关键字、回复侧开关
+    const insp = options.inspect && typeof options.inspect === 'object' ? options.inspect : {}
+    const inspOn = insp.enabled === true
+    const inspBtn = $('insp-btn-enabled')
+    if (inspBtn) {
+      inspBtn.classList.toggle('is-active', inspOn)
+      inspBtn.setAttribute('aria-pressed', inspOn ? 'true' : 'false')
+      inspBtn.textContent = inspOn ? '已开启' : '已关闭'
+    }
+    const inspRespOn = insp.captureResponses !== false
+    const inspRespBtn = $('insp-btn-responses')
+    if (inspRespBtn) {
+      inspRespBtn.classList.toggle('is-active', inspRespOn)
+      inspRespBtn.setAttribute('aria-pressed', inspRespOn ? 'true' : 'false')
+      inspRespBtn.textContent = inspRespOn ? '已开启' : '已关闭'
+      inspRespBtn.disabled = !inspOn
+    }
+    const kwInput = $('insp-keywords')
+    // 输入框不抢用户正在打的字：只在没聚焦时同步（这里不再用 value 塞整份列表，
+    // 列表走下面的 chips；输入框只承载「正在添加的那一个词」）
+    if (kwInput && document.activeElement !== kwInput && !kwInput.dataset.dirty) {
+      kwInput.value = ''
+    }
+    // 自定义关键字 chips：每个词一个 chip，点 × 删除。
+    // chips 的点击回调在这里现建，捕获本函数里的 inspPatch —— 以前把回调挪进
+    // wire() 作用域时引用不到它，一点删除就 ReferenceError 掀翻整页（「页面已停止工作」）。
+    const inspPatch = (patch, msg) => {
+      const base = options.inspect && typeof options.inspect === 'object' ? options.inspect : {}
+      save({ inspect: { ...base, ...patch } }, msg)
+      flush()
+    }
+    const kwChips = $('insp-keyword-chips')
+    if (kwChips) {
+      const kws = Array.isArray(insp.keywords) ? insp.keywords : []
+      kwChips.replaceChildren(...kws.map((k) => el('button', {
+        type: 'button',
+        class: 'chip kw-chip',
+        role: 'listitem',
+        title: `删除「${k}」`,
+        onclick: () => {
+          const next = kws.filter((x) => x !== k)
+          inspPatch({ keywords: next }, `已删除关键字「${k}」`)
+          renderSettings()
+        },
+      }, k, el('span', { class: 'kw-x', text: '×' }))))
+    }
+    // 回复命中处理模式（守护）
+    const guardAction = $('insp-guard-action')
+    if (guardAction) {
+      const act = insp.guard?.action === 'delete' || insp.guard?.action === 'replace' ? insp.guard.action : ''
+      if (guardAction.value !== act) guardAction.value = act
+      const note = $('insp-guard-note')
+      if (note) note.hidden = act !== 'delete'
+      // 占位文案输入框只在「删除重问」下出现
+      const phRow = $('insp-placeholder-row')
+      if (phRow) phRow.hidden = act !== 'delete'
+      const phInput = $('insp-placeholder')
+      if (phInput && document.activeElement !== phInput && !phInput.dataset.dirty) {
+        // 默认占位是固定文案：空着显示 placeholder 提示，不把默认值当用户配置
+        phInput.value = typeof insp.guard?.placeholder === 'string' ? insp.guard.placeholder : ''
+      }
+    }
+
     const clearBtn = $('rt-btn-clear-routing')
     if (clearBtn) clearBtn.disabled = wrapCount === 0
     const exitBtn = $('rt-btn-exit-routing')
@@ -1233,6 +1337,7 @@
     const picked = Boolean(findEntry(selected))
     $('modal').hidden = !picked
     renderRejects()
+    renderInspect()
     renderSettings()
   }
 
@@ -1699,6 +1804,91 @@
     $('rt-btn-refusal-watch')?.addEventListener('click', () => {
       const next = !(options.refusalWatch !== false)
       save({ refusalWatch: next }, next ? '已开启：观测空推脱日志' : '已关闭：空推脱日志观测')
+      flush()
+    })
+
+    // ── 请求观测（inspect）──
+    const inspPatch = (patch, msg) => {
+      const base = options.inspect && typeof options.inspect === 'object' ? options.inspect : {}
+      save({ inspect: { ...base, ...patch } }, msg)
+      flush()
+    }
+
+    $('insp-btn-enabled')?.addEventListener('click', () => {
+      const base = options.inspect && typeof options.inspect === 'object' ? options.inspect : {}
+      const next = base.enabled !== true
+      inspPatch({ enabled: next }, next
+        ? '已开启请求观测：请求/回复将截断记录到本地 inspect.json（默认关闭，数据不出本机）'
+        : '已关闭请求观测：不再记录任何内容')
+    })
+
+    $('insp-btn-responses')?.addEventListener('click', () => {
+      const next = !(options.inspect?.captureResponses !== false)
+      inspPatch({ captureResponses: next }, next ? '已开启：回复也记录并参与关键字匹配' : '已关闭：只记录请求侧')
+    })
+
+    // ── 关键字：交互式列表 ──
+    // 输入框一次加一个词（也支持一次粘多个，逗号/换行拆开）；chips 上点 × 删除。
+    // 只有用户自己加的词：没有内置词表，配什么匹配什么，一个没配就只记录不处理。
+    const addKeywords = () => {
+      const input = $('insp-keywords')
+      if (!input) return
+      const fresh = String(input.value ?? '')
+        .split(/[,\n，、]/)
+        .map((k) => k.trim())
+        .filter(Boolean)
+      if (!fresh.length) return
+      const cur = Array.isArray(options.inspect?.keywords) ? options.inspect.keywords : []
+      const merged = [...cur]
+      let added = 0
+      for (const k of fresh) {
+        if (merged.some((x) => x.toLowerCase() === k.toLowerCase())) continue
+        if (merged.length >= 32) break
+        merged.push(k)
+        added++
+      }
+      delete input.dataset.dirty
+      input.value = ''
+      inspPatch({ keywords: merged }, added
+        ? `已添加 ${added} 个关键字${merged.length >= 32 ? '（已达 32 个上限）' : ''}`
+        : '这些关键字已经在列表里了')
+      renderSettings()
+    }
+    $('insp-keywords')?.addEventListener('input', (e) => { e.target.dataset.dirty = '1' })
+    $('insp-keywords')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addKeywords() } })
+    $('insp-btn-keywords')?.addEventListener('click', addKeywords)
+
+    // 回复命中处理模式（守护）：保留已配的 placeholder，切模式不丢
+    $('insp-guard-action')?.addEventListener('change', (e) => {
+      const action = e.target.value
+      const base = options.inspect && typeof options.inspect === 'object' ? options.inspect : {}
+      const oldGuard = base.guard && typeof base.guard === 'object' ? base.guard : {}
+      const guard = action
+        ? { action, ...(typeof oldGuard.placeholder === 'string' && oldGuard.placeholder.trim() ? { placeholder: oldGuard.placeholder } : {}) }
+        : null
+      save({ inspect: { ...base, guard } }, action === 'delete'
+        ? '已开启删除重问：命中回复整条替换，下一轮要求模型重新作答'
+        : action === 'replace'
+          ? '已开启仅替换文本：命中文字换成 ***'
+          : '已关闭回复命中处理：只记录不改回复')
+      flush()
+    })
+
+    // 占位文案：留空恢复默认
+    $('insp-placeholder')?.addEventListener('input', (e) => { e.target.dataset.dirty = '1' })
+    $('insp-placeholder')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('insp-btn-placeholder')?.click() } })
+    $('insp-btn-placeholder')?.addEventListener('click', () => {
+      const input = $('insp-placeholder')
+      if (!input) return
+      const text = String(input.value ?? '').trim()
+      delete input.dataset.dirty
+      const base = options.inspect && typeof options.inspect === 'object' ? options.inspect : {}
+      const oldGuard = base.guard && typeof base.guard === 'object' ? base.guard : {}
+      const action = oldGuard.action === 'delete' || oldGuard.action === 'replace' ? oldGuard.action : ''
+      const guard = action ? { action, ...(text ? { placeholder: text } : {}) } : null
+      save({ inspect: { ...base, guard } }, text
+        ? '已保存占位文案：命中回复将替换成这段文字'
+        : '已恢复默认占位文案')
       flush()
     })
 

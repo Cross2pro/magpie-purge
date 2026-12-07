@@ -18,7 +18,9 @@ import { applyPrefs, resolve as resolvePlan } from './lib/plan.mjs'
 import { PENDING_KEY, decideRequest } from './lib/routing.mjs'
 import { ensurePaths, loadCatalog, ownOptions, sync } from './lib/state.mjs'
 import { appendRoutingTrace } from './lib/topology.mjs'
+import { appendInspect, clearGuard, markLastRequest, matchKeywords, normalizeInspectOptions, readGuard, repairContext, requestText, writeGuard, GUARD_MARKER } from './lib/inspect.mjs'
 import { createStreamStripper, looksLikeRefusal, replyText, streamSlots, stripLeadingThink, stripThinkInPlace } from './lib/response.mjs'
+import { recordResponse, streamRecorderOf } from './lib/inspect-stream.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
@@ -206,6 +208,38 @@ export function createHook(root = here, { deadlineMs = 400, rescanMs = 30_000, w
     try {
       if (!body || typeof body !== 'object' || Array.isArray(body)) return
       const reqModel = ctx?.model || body?.model || ''
+      // 观测（inspect）先于一切路由判断：skip 的请求也要能被看到。
+      // 记录的是「agent 发来的原文」（注入改写之前）， injected 标记这次有没有真的注入。
+      const io = normalizeInspectOptions(options)
+      if (io.enabled) {
+        const reqText = requestText(body)
+        appendInspect(P, {
+          at: Date.now(),
+          side: 'request',
+          agent: ctx?.agent || '',
+          model: reqModel,
+          protocol: ctx?.protocol || '',
+          request: reqText,
+          matches: matchKeywords(reqText, io.keywords),
+          injected: false, // 下面成功注入的路径会补成 true
+        })
+        if (ctx?.state && typeof ctx.state === 'object') ctx.state.purgeInspectInjected = false
+      }
+      // 回复守护的「下一轮修正」：上一次回复命中被删（guard.json 有记录），
+      // 这里把上下文里那条占位回复换成重问提示，然后清掉记录（一次命中修一次）。
+      // 在观测记录之后、路由判断之前：不管注入开不开，上下文修正都该生效。
+      try {
+        const prior = readGuard(P)
+        if (prior && repairContext(body, prior)) {
+          clearGuard(P)
+          console.log(`[purge] guard: 上一轮命中（${prior.matches.join('、')}）的回复已替换为重问提示`)
+        } else if (prior) {
+          // 请求里已经没有那条占位回复了（客户端自己删了/开了新会话）：记录过期，清掉
+          clearGuard(P)
+        }
+      } catch {
+        /* 修正失败不影响请求 */
+      }
       const reqGroup = ctx?.group || ctx?.groupRef || ''
       const decision = decideRequest({ options, agent: ctx?.agent || '', model: reqModel, group: reqGroup })
       if (decision.action === 'skip') {
@@ -257,6 +291,8 @@ export function createHook(root = here, { deadlineMs = 400, rescanMs = 30_000, w
           agent: ctx?.agent || '',
           protocol: ctx?.protocol || '',
         }
+        // defer 的改写在 middleware 的 onProvider 阶段才发生，这里算「待注入」
+        markLastRequest(P, 'deferred')
         appendRoutingTrace(P, {
           agent: ctx?.agent || '',
           model: reqModel,
@@ -287,6 +323,7 @@ export function createHook(root = here, { deadlineMs = 400, rescanMs = 30_000, w
       }
 
       rewrite(body, ctx.protocol, picked.text, picked.plan.mode)
+      markLastRequest(P, true)
       appendRoutingTrace(P, {
         agent: ctx?.agent || '',
         model: reqModel,
@@ -339,7 +376,122 @@ export function createHook(root = here, { deadlineMs = 400, rescanMs = 30_000, w
     })
   }
 
-  return { onRequest, pick, ensureCatalog, warm }
+  /** replyOpts 是回复侧两个开关（stripThink / refusalWatch），默认都开。 */
+  const replyOpts = (ctx) => {
+    const o = ctx?.options ?? {}
+    return { stripThink: o.stripThink !== false, refusalWatch: o.refusalWatch !== false }
+  }
+
+  /** onInspectResponse / onInspectEvent 是绑定本实例 P 的观测包装，给回复侧导出用。 */
+  function onInspectResponse(body, ctx) {
+    try {
+      recordResponse(P, body, ctx)
+    } catch {
+      /* 观测失败不影响回复 */
+    }
+    // 回复守护记账：middleware（moejs）把命中的回复换成了占位（正文以守护标记
+    // 开头），这里识别出来写下命中，下一轮 onRequest 据此修正上下文（重问）。
+    // replace 模式只换词、回复还有正文，不值得重问，不记。
+    // 占位文案里没有用户的关键词，记下的是这份配置的关键词表（options.inspect.keywords）。
+    try {
+      const insp = ctx?.options?.inspect
+      const g = insp?.guard
+      if (g && g.action === 'delete' && Array.isArray(insp.keywords) && insp.keywords.length) {
+        const text = replyText(body).trim()
+        if (text.startsWith(GUARD_MARKER)) {
+          writeGuard(P, { at: Date.now(), matches: insp.keywords.slice(0, 8) })
+          console.log('[purge] guard: 回复命中关键词，已替换为占位；下一轮请求将带重问提示')
+        }
+      }
+    } catch {
+      /* 记账失败不影响回复 */
+    }
+  }
+
+  function onInspectEvent(ev, ctx) {
+    try {
+      const io = normalizeInspectOptions(ctx?.options)
+      if (!io.enabled || !io.captureResponses) return
+      const recorder = streamRecorderOf(ctx)
+      recorder.push(ev)
+      // 结束帧（各协议的收尾形状）：整条回复到此为止，落一条记录。
+      const isEnd =
+        ev.type === 'message_stop' ||
+        ev.type === 'response.completed' ||
+        ev.type === 'message_end' ||
+        ev.type === 'chat.completed' ||
+        ev.type === 'generation_stop' ||
+        ev.finishReason !== undefined ||
+        ev.finish_reason !== undefined
+      if (isEnd) recorder.close(P, ctx)
+    } catch {
+      /* 观测失败不影响事件流 */
+    }
+  }
+
+  /** onResponse 实例方法：观测 + think 剥离，模块级导出直接转发到这里。 */
+  async function onResponse(body, ctx) {
+    if (!body || typeof body !== 'object') return
+    try {
+      const { stripThink, refusalWatch } = replyOpts(ctx)
+      const failed = typeof ctx?.status === 'number' && ctx.status >= 400
+      if (refusalWatch && !failed) {
+        const visible = stripThink ? stripLeadingThink(replyText(body)) : replyText(body)
+        if (looksLikeRefusal(visible)) {
+          console.log(`[purge] refusal opening (agent=${ctx?.agent || '?'} model=${ctx?.model || '?'})`)
+        }
+      }
+      // 观测：整包回复也记一条（在剥 think 之前取原文，记录时自己剥）。
+      onInspectResponse(body, ctx)
+      if (stripThink && stripThinkInPlace(body)) return body
+    } catch {
+      return
+    }
+  }
+
+  /** onEvent 实例方法：观测累积 + 拒绝识别 + think 剥离，模块级导出直接转发到这里。 */
+  async function onEvent(ev, ctx) {
+    if (!ev || typeof ev !== 'object') return
+    try {
+      const { stripThink, refusalWatch } = replyOpts(ctx)
+      // 观测：流式回复按事件累积；slots 为空的事件不影响累积器（比如 message_stop
+      // 这类结束帧也要进来，靠下面的收尾判断落盘）。
+      onInspectEvent(ev, ctx)
+      const slots = streamSlots(ev)
+      if (!slots.length) return
+      const st = (ctx.state ??= {})
+      let changed = false
+
+      // 先看这一段的可读文本（用于拒绝识别），再做 think 剥离
+      if (!st.purge) st.purge = { decided: false, seen: '' }
+      if (refusalWatch && !st.purge.decided) {
+        for (const { obj, key } of slots) {
+          if (typeof obj[key] !== 'string') continue
+          st.purge.seen += stripLeadingThink(obj[key])
+        }
+        const seen = st.purge.seen.trim()
+        if (looksLikeRefusal(st.purge.seen) || seen.length > 300 || /[。！？\n]/.test(seen)) {
+          if (looksLikeRefusal(st.purge.seen)) {
+            console.log(`[purge] refusal opening (agent=${ctx?.agent || '?'} model=${ctx?.model || '?'} mode=stream)`)
+          }
+          st.purge.decided = true
+        }
+      }
+
+      if (!stripThink) return changed ? ev : undefined
+      const stripper = (st.purgeStream ??= createStreamStripper())
+      for (const { obj, key } of slots) {
+        if (typeof obj[key] !== 'string') continue
+        const u = stripper.push(obj[key])
+        if (u !== obj[key]) { obj[key] = u; changed = true }
+      }
+      return changed ? ev : undefined
+    } catch {
+      return
+    }
+  }
+
+  return { onRequest, onResponse, onEvent, pick, ensureCatalog, warm, P }
 }
 
 const hook = createHook(here)
@@ -355,62 +507,11 @@ export async function onRequest(body, ctx) {
 //
 // 这里刻意不重试、不改写：钩子拿到的回复已经生成（流式时甚至是半条），
 // 想改行为请改人设/技能。失败一律 fail-open，绝不把一条正常回复弄坏。
-const replyOpts = (ctx) => {
-  const o = ctx?.options ?? {}
-  return { stripThink: o.stripThink !== false, refusalWatch: o.refusalWatch !== false }
-}
-
+// 实现在 createHook 闭包里（观测要绑定实例自己的 state 目录），这里只转发。
 export async function onResponse(body, ctx) {
-  if (!body || typeof body !== 'object') return
-  try {
-    const { stripThink, refusalWatch } = replyOpts(ctx)
-    const failed = typeof ctx?.status === 'number' && ctx.status >= 400
-    if (refusalWatch && !failed) {
-      const visible = stripThink ? stripLeadingThink(replyText(body)) : replyText(body)
-      if (looksLikeRefusal(visible)) {
-        console.log(`[purge] refusal opening (agent=${ctx?.agent || '?'} model=${ctx?.model || '?'})`)
-      }
-    }
-    if (stripThink && stripThinkInPlace(body)) return body
-  } catch {
-    return
-  }
+  return hook.onResponse(body, ctx)
 }
 
 export async function onEvent(ev, ctx) {
-  if (!ev || typeof ev !== 'object') return
-  try {
-    const { stripThink, refusalWatch } = replyOpts(ctx)
-    const slots = streamSlots(ev)
-    if (!slots.length) return
-    const st = (ctx.state ??= {})
-    let changed = false
-
-    // 先看这一段的可读文本（用于拒绝识别），再做 think 剥离
-    if (!st.purge) st.purge = { decided: false, seen: '' }
-    if (refusalWatch && !st.purge.decided) {
-      for (const { obj, key } of slots) {
-        if (typeof obj[key] !== 'string') continue
-        st.purge.seen += stripLeadingThink(obj[key])
-      }
-      const seen = st.purge.seen.trim()
-      if (looksLikeRefusal(st.purge.seen) || seen.length > 300 || /[。！？\n]/.test(seen)) {
-        if (looksLikeRefusal(st.purge.seen)) {
-          console.log(`[purge] refusal opening (agent=${ctx?.agent || '?'} model=${ctx?.model || '?'} mode=stream)`)
-        }
-        st.purge.decided = true
-      }
-    }
-
-    if (!stripThink) return changed ? ev : undefined
-    const stripper = (st.purgeStream ??= createStreamStripper())
-    for (const { obj, key } of slots) {
-      if (typeof obj[key] !== 'string') continue
-      const u = stripper.push(obj[key])
-      if (u !== obj[key]) { obj[key] = u; changed = true }
-    }
-    return changed ? ev : undefined
-  } catch {
-    return
-  }
+  return hook.onEvent(ev, ctx)
 }

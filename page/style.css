@@ -1045,6 +1045,33 @@ textarea.text-edit:focus-visible {
 .fold-body code { font-family: var(--mono); }
 .stack { display: grid; gap: 6px; }
 
+/* 请求观测列表：元数据一行、预览一行；命中关键字的条目加左侧色条。 */
+.inspect-list { list-style: none; padding-left: 0 !important; }
+.inspect-list li { border-left: 2px solid transparent; padding-left: 8px; }
+.inspect-list li.inspect-hit { border-left-color: var(--warn, #d29922); }
+.inspect-list .inspect-meta strong { color: var(--text, inherit); font-weight: 600; }
+.inspect-list .inspect-meta span { color: var(--muted); }
+.inspect-list .inspect-preview {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.inspect-list .inspect-empty { list-style: none; }
+.inspect-badge { margin-left: 6px; color: var(--warn, #d29922); }
+
+/* 关键字 chips（设置页）：词 + 删除 ×；内置关闭态变灰并显示 ↺ */
+.keyword-chips { margin: 2px 0 4px; }
+.keyword-chips:empty { display: none; }
+.kw-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 260px; }
+.kw-chip .kw-x { color: var(--muted); font-size: 13px; line-height: 1; }
+.kw-chip:hover .kw-x { color: var(--danger, #c0392b); }
+.kw-chip-off { opacity: 0.55; text-decoration: line-through; }
+.kw-chip-off:hover { opacity: 0.85; text-decoration: none; }
+.kw-chip-off:hover .kw-x { color: var(--ok, #2ea44f); }
+
 .status { margin: 16px 0 0; font-size: 12.5px; color: var(--muted); }
 .status[data-tone="bad"] { color: var(--danger); }
 .status[data-tone="good"] { color: var(--ok); }

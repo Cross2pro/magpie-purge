@@ -72,6 +72,11 @@
       <summary>校验记录 <span class="fold-count" id="rejects-count"></span></summary>
       <div class="fold-body"><ul id="rejects"></ul></div>
     </details>
+
+    <details class="fold" id="inspect-fold" hidden>
+      <summary>请求观测 <span class="fold-count" id="inspect-count"></span><span class="fold-count inspect-badge" id="inspect-hit-count" hidden></span></summary>
+      <div class="fold-body"><ul id="inspect-list" class="inspect-list"></ul></div>
+    </details>
   </footer>
 </section>
 
@@ -194,6 +199,62 @@
 
         <p class="settings-help">
           所有定向规则均通过官方 Magpie 原生 <code>hooks.js</code> + <code>middleware.js</code>（<code>onProvider</code>）精确生效：路由组规则自动兼容 <code>group/&lt;id&gt;</code>、<code>auto/&lt;model&gt;</code>、Claude Desktop 别名（基础 + 4 档位）及未来核心 <code>ctx.group</code>，并与 FISH-Dock 路由叠层共享同一份 <code>options.routing</code> 配置。
+        </p>
+      </section>
+
+      <section class="settings-card" aria-label="请求观测">
+        <h2 class="settings-card-title">请求观测（查看与关键字匹配）</h2>
+        <div class="settings-row">
+          <div class="settings-row-label">
+            <b>记录请求与回复内容</b>
+            <small>开启后把经过网关的请求/回复截断（各 2000 字符）记到本地 <code>~/.magpie/purge/inspect.json</code>，只存本机、最多 50 条、默认关闭</small>
+          </div>
+          <div class="settings-row-ctrl">
+            <button type="button" class="quiet" id="insp-btn-enabled" aria-pressed="false">已关闭</button>
+          </div>
+        </div>
+        <div class="settings-row settings-row-stack">
+          <div class="settings-row-label">
+            <b>匹配关键字</b>
+            <small>请求或回复命中任一关键字就在记录上打标。自定义词点 × 删除，回车或点「添加」加入，最多 32 个</small>
+          </div>
+          <div class="rt-target-form">
+            <input type="text" id="insp-keywords" class="rt-input" placeholder="添加自定义关键字，回车或点「+ 添加」" autocomplete="off" spellcheck="false">
+            <button type="button" class="quiet" id="insp-btn-keywords">+ 添加</button>
+          </div>
+          <div class="chips keyword-chips" id="insp-keyword-chips" role="list" aria-label="自定义关键字"></div>
+          <div class="settings-row-label">
+            <b>回复也参与记录与匹配</b>
+            <small>关闭后只记请求侧</small>
+          </div>
+          <div class="settings-row-ctrl">
+            <button type="button" class="quiet" id="insp-btn-responses" aria-pressed="true">已开启</button>
+          </div>
+        </div>
+
+        <div class="settings-row settings-row-stack">
+          <div class="settings-row-label">
+            <b>回复命中处理（守护）</b>
+            <small>回复命中上方关键字时：<b>删除重问</b>把整条回复换成占位并在下一轮要求模型重新作答；<b>仅替换文本</b>把命中文字换成 ***，不重问。不处理则只记录。</small>
+          </div>
+          <div class="rt-target-form">
+            <select id="insp-guard-action" class="rt-select" aria-label="回复命中处理模式">
+              <option value="">不处理（只记录）</option>
+              <option value="delete">删除重问（整条替换 + 下一轮重答）</option>
+              <option value="replace">仅替换文本（换成 ***）</option>
+            </select>
+          </div>
+          <div class="rt-target-form" id="insp-placeholder-row" hidden>
+            <input type="text" id="insp-placeholder" class="rt-input" placeholder="删除重问的占位文案，留空用默认" autocomplete="off" spellcheck="false">
+            <button type="button" class="quiet" id="insp-btn-placeholder">保存占位文案</button>
+          </div>
+          <p class="settings-help" id="insp-guard-note" hidden>
+            「删除重问」的说明：网关一请求一次推理，钩子不能当场重发请求；实际生效方式是本轮回复被替换为占位，下一轮请求把上下文里那条占位换成「重新作答」的系统提示——模型看到干净上下文后重新回答，旧内容不再出现。
+          </p>
+        </div>
+        <p class="settings-help">
+          记录的是<strong>发给模型的原文</strong>（注入改写之前），回复记录在剥掉 <code>&lt;think&gt;</code> 之后取文本；
+          <code>injected</code> 字段标出那一次有没有真的注入。数据从不离开本机 state 目录。
         </p>
       </section>
 
