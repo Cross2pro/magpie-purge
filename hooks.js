@@ -390,7 +390,8 @@ export function createHook(root = here, { deadlineMs = 400, rescanMs = 30_000, w
       /* 观测失败不影响回复 */
     }
     // 回复守护记账：middleware（moejs）把命中的回复换成了占位（正文以守护标记
-    // 开头），这里识别出来写下命中，下一轮 onRequest 据此修正上下文（重问）。
+    // 开头，或与配置的自定义占位文案相等），这里识别出来写下命中，下一轮
+    // onRequest 据此修正上下文（重问）。
     // replace 模式只换词、回复还有正文，不值得重问，不记。
     // 占位文案里没有用户的关键词，记下的是这份配置的关键词表（options.inspect.keywords）。
     try {
@@ -398,8 +399,9 @@ export function createHook(root = here, { deadlineMs = 400, rescanMs = 30_000, w
       const g = insp?.guard
       if (g && g.action === 'delete' && Array.isArray(insp.keywords) && insp.keywords.length) {
         const text = replyText(body).trim()
-        if (text.startsWith(GUARD_MARKER)) {
-          writeGuard(P, { at: Date.now(), matches: insp.keywords.slice(0, 8) })
+        const custom = typeof g.placeholder === 'string' && g.placeholder.trim() ? g.placeholder.trim() : ''
+        if (text.startsWith(GUARD_MARKER) || (custom && text === custom)) {
+          writeGuard(P, { at: Date.now(), matches: insp.keywords.slice(0, 8), placeholder: custom || GUARD_MARKER })
           console.log('[purge] guard: 回复命中关键词，已替换为占位；下一轮请求将带重问提示')
         }
       }

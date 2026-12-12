@@ -13,13 +13,16 @@
 import { rewrite, supported } from './lib/rewrite.mjs'
 import { PENDING_KEY, matchProviderTarget } from './lib/routing.mjs'
 import {
+  createStreamGuard,
   guardEventSlots,
+  guardEventEnd,
   guardHitInReply,
+  guardMatcher,
   guardOptions,
   guardPlaceholderReply,
   guardReplaceReply,
   guardReplaceText,
-  guardMatcher,
+  streamGuardHold,
 } from './lib/purge-guard.mjs'
 
 export function onRequest(body, ctx) {
@@ -69,8 +72,8 @@ export function onProvider(body, ctx) {
 // 未配置 / 关键词为空 / 配置不完整时一律原样放行。
 //
 // 流式（onEvent）：replace 模式逐事件替换命中文字（与 word-guard 同一限制：一个词
-// 被切在两个事件里看不见）；delete 模式同样逐事件替换——整条流删不掉（网关把字节
-// 直接转发，middleware 拿不到「重来一次」），替换成占位是契约内能做到的全部。
+// 被切在两个事件里看不见）；delete 模式缓冲到流结束再判定——扣住文本增量，
+// 结束帧到达时命中了发占位事件、没命中把缓冲原样补发（跨 chunk 关键词也看得见）。
 // 整包（onResponse）：delete 返回占位回复（整体替换），replace 就地替换。
 
 export function onEvent(ev, ctx) {
@@ -78,6 +81,31 @@ export function onEvent(ev, ctx) {
   try {
     const g = guardOptions(ctx?.options)
     if (!g) return
+    // delete 模式：扣事件、缓冲文本、流结束再判定（缓冲器挂在 ctx.state，
+    // 每个 middleware 一个 runtime，跨事件存活）。
+    if (g.action === 'delete') {
+      const st = ctx?.state ?? {}
+      if (!st.purgeGuard) st.purgeGuard = createStreamGuard(g)
+      const guard = st.purgeGuard
+      // 结束帧：先把判定结果（缓冲或占位）作为文本事件发出，
+      // 再返回 undefined 让结束帧本身原样放行——客户端收到的顺序不变
+      if (guardEventEnd(ev)) {
+        const out = streamGuardFlush(guard)
+        return out ?? undefined
+      }
+      // 超限放弃缓冲：回退到逐事件掩码（旧行为）
+      if (guard.overflow) {
+        const re = guardMatcher(g.keywords)
+        let changed = false
+        for (const { obj, key } of guardEventSlots(ev)) {
+          if (typeof obj[key] !== 'string') continue
+          const u = guardReplaceText(obj[key], re, g.mask)
+          if (u !== obj[key]) { obj[key] = u; changed = true }
+        }
+        return changed ? ev : undefined
+      }
+      return streamGuardHold(guard, ev)
+    }
     const re = guardMatcher(g.keywords)
     if (!re) return
     let changed = false
@@ -90,6 +118,28 @@ export function onEvent(ev, ctx) {
   } catch {
     return
   }
+}
+
+/**
+ * streamGuardFlush 在流结束时把缓冲放行，返回一个文本事件（或 undefined）：
+ *   - 命中关键词 → 一个带占位文本的文本事件（整体替换）；
+ *   - 没命中 → 把缓冲原样补发（正常回复几乎无损地放行）。
+ * 返回后 onEvent 再让结束帧本身原样放行，客户端的事件顺序不变。
+ */
+function streamGuardFlush(guard) {
+  const text = guard.buffered
+  guard.buffered = ''
+  guard.held = false
+  if (!text.trim()) return
+  // guard.re 是编译好的正则；guardHits 收关键词数组，这里直接用正则扫
+  guard.re.lastIndex = 0
+  const hit = guard.re.test(text)
+  if (!hit) {
+    // 没命中：把缓冲原样补发回去
+    return { type: 'content_block_delta', delta: { type: 'text_delta', text } }
+  }
+  // 命中：换成占位文本
+  return { type: 'content_block_delta', delta: { type: 'text_delta', text: guard.placeholder } }
 }
 
 export function onResponse(body, ctx) {

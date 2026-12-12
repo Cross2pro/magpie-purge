@@ -158,6 +158,7 @@ magpie plugin options magpie-purge '{"refusalWatch":false}'
   - **Claude Desktop / Claude Code 别名自动解析**：magpie 网关在 Claude Desktop 场景下会把路由组引用哈希为 10 位数字别名（`mythos-magpie-<n>`、`anthropic/magpie-<n>`、`claude-magpie-<n>`、`magpie-<n>.anthropic.*`，含 `[1m]` 后缀及 `opus / sonnet / haiku / fable` 4 个档位）。`lib/routing.mjs` 会自动按 FNV-1a 64 `% 1e10` 反查回已配置的 `groupId`，无需用户手工换算别名；若未来 magpie 核心落地 `ctx.group`（[yetone/magpie#9222](https://github.com/yetone/magpie/issues/9222)），插件也会自动优先采用。
   - **手工组与自动发现组差异**：手工创建的路由组在 magpie 中的规范引用为 `group/<id>`，配置时直接填 `<id>`（或 `group/<id>`）；自动发现组的规范引用为 `auto/<model>`，其 Desktop 别名哈希输入不同，配置时需显式填写 `auto/<model>`（例如 `auto/deepseek-v3`）。
 - **回复侧处理**：`onResponse` / `onEvent` 负责剥离回复开头的 `<think>…</think>`（含跨 chunk 流式缓冲）与保守记录空推脱日志（`[purge] refusal opening`），不重试、不篡改回复，失败一律 fail-open。
+- **关键词守护（guard）**：`replace` 模式在流式与整包回复里把命中文字换成掩码；`delete` 模式把整条回复换成占位并记账，下一轮请求把上下文里那条占位换成重问提示（模型基于原问题重新作答）。流式 `delete` 采用「缓冲到流结束再判定」：文本增量扣在`ctx.state` 的缓冲里，结束帧到达时命中了发占位文本、没命中把缓冲原样补发——跨 chunk 的关键词也看得见（旧的逐事件掩码看不见）；缓冲超过 512 KB 放弃缓冲，回退逐事件掩码。自定义占位文案同样被识别与记账。
 - **正文拆出原因**：为避免 130 KB 红队手册内联进 `page/catalog.js` 触发 Windows Defender 误判（`Trojan:Script/Wacatac.C!ml`），正文拆出后通过 `page/hostread.js` 按「直连 `fetch` → 宿主窗口 `asset` 代取」双通道按需读取。
 - **液态玻璃（magpie 2.4.0+）**：`page/glass.js` 直接读取宿主四区域（`sidebar / content / overlay / control`）参数与官方 `--magpie-*` token，画布全透、行块玻璃化，并在不支持 `backdrop-filter` 或减弱透明时自动降级实底。
 - **边界**：只处理经过 magpie 网关的请求；页面不读磁盘；不执行导入包里的任何脚本；坏包整包拒绝。
@@ -204,6 +205,7 @@ node tools/scan.mjs --json
 
 | 版本 | 要点 |
 | --- | --- |
+| 未发布 | 修复关键词守护 `delete` 模式对流式回复不生效：`onEvent` 缓冲文本增量到流结束再判定（跨 chunk 关键词可见，命中发占位文本、没命中原样补发缓冲；超 512 KB 回退逐事件掩码）；hooks 侧识别自定义占位文案并记账，`repairContext` 按 `guard.json` 里的 `placeholder` 修正上下文 |
 | `0.9.1` | 修复 Claude Desktop / Claude Code 下按 `groupId` 路由定向不生效（Closes #4）：后端原生解析 Desktop 别名（基础 + 4 档位与 `auto/<model>` 自动组）并优先兼容未来核心 `ctx.group`；修复 `providerScoped` 严格隔离组目标；设置页新增「按路由组定向注入」选择器 |
 | `0.9.0` | 合并路由定向注入（PR #3，Closes #1）与回复侧处理（PR #2）：新增 `middleware.js` 两阶段供应商/模型精确注入、`onResponse`/`onEvent` 剥离回复开头 `<think>` 与空推脱观测日志；二级页「外观与选项」补齐官方无修改 Magpie 原生可用的 Agent / 供应商 / 模型定向规则配置与回复侧开关 |
 | `0.8.4` | 行/事实块补上宿主同款光学；状态徽标、类型标签、模式下拉吃玻璃胶囊；解除滚动区 backdrop root |

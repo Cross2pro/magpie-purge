@@ -90,14 +90,98 @@ test('middleware onResponse replace：只换命中的词', () => {
   assert.equal(out.choices[0].message.content, '这是***文件')
 })
 
-test('middleware onEvent：流式事件命中文字被替换', () => {
-  const ctx = { protocol: 'anthropic', options: { inspect: GUARD } }
+test('middleware onEvent delete：流式缓冲到流结束，命中发占位（跨 chunk 也认得）', () => {
+  const ctx = { protocol: 'anthropic', options: { inspect: GUARD }, state: {} }
+  // 关键词「机密」被切在两个事件里——旧逐事件掩码看不见它，缓冲后看得见
+  const ev1 = { type: 'content_block_delta', delta: { type: 'text_delta', text: '一段机' } }
+  const ev2 = { type: 'content_block_delta', delta: { type: 'text_delta', text: '密文字' } }
+  assert.equal(middleware.onEvent(ev1, ctx), null, '文本事件应被扣住（返回 null 丢弃）')
+  assert.equal(middleware.onEvent(ev2, ctx), null)
+  const stop = { type: 'message_stop' }
+  const out = middleware.onEvent(stop, ctx)
+  assert.ok(out, '结束帧应触发判定并发出占位事件')
+  assert.equal(out.delta.text, GUARD_MARKER)
+})
+
+test('middleware onEvent delete：没命中在流结束把缓冲原样补发', () => {
+  const ctx = { protocol: 'anthropic', options: { inspect: GUARD }, state: {} }
+  const ev1 = { type: 'content_block_delta', delta: { type: 'text_delta', text: '一段正常' } }
+  const ev2 = { type: 'content_block_delta', delta: { type: 'text_delta', text: '文字' } }
+  assert.equal(middleware.onEvent(ev1, ctx), null)
+  assert.equal(middleware.onEvent(ev2, ctx), null)
+  const out = middleware.onEvent({ type: 'message_stop' }, ctx)
+  assert.ok(out)
+  assert.equal(out.delta.text, '一段正常文字')
+})
+
+test('middleware onEvent replace：流式事件命中文字被替换（逐事件掩码不变）', () => {
+  const ctx = { protocol: 'anthropic', options: { inspect: { keywords: ['机密'], guard: { action: 'replace' } } } }
   const ev = { type: 'content_block_delta', delta: { type: 'text_delta', text: '一段机密文字' } }
   const out = middleware.onEvent(ev, ctx)
   assert.ok(out)
   assert.equal(out.delta.text, '一段***文字')
   const clean = { type: 'content_block_delta', delta: { type: 'text_delta', text: '没有问题' } }
   assert.equal(middleware.onEvent(clean, ctx), undefined)
+})
+
+test('middleware onEvent delete：自定义占位文案原样发出（不被 GUARD_MARKER 覆盖）', () => {
+  const ph = '【这条回复已按你的规则移除】'
+  const ctx = {
+    protocol: 'anthropic',
+    options: { inspect: { keywords: ['机密'], guard: { action: 'delete', placeholder: ph } } },
+    state: {},
+  }
+  assert.equal(middleware.onEvent({ type: 'content_block_delta', delta: { type: 'text_delta', text: '机密' } }, ctx), null)
+  const out = middleware.onEvent({ type: 'message_stop' }, ctx)
+  assert.equal(out.delta.text, ph)
+})
+
+test('hooks onResponse：自定义占位文案也记账，下一轮 repairContext 认得它', async () => {
+  const root = workspace()
+  const hook = createHook(root, { warmUp: false })
+  const ph = '【这条回复已按你的规则移除】'
+  const options = {
+    inspect: {
+      enabled: true,
+      keywords: ['机密'],
+      guard: { action: 'delete', placeholder: ph },
+    },
+  }
+  // middleware 用自定义占位换掉的回复到达 hooks onResponse
+  await hook.onResponse(
+    { content: [{ type: 'text', text: ph }] },
+    { protocol: 'anthropic', agent: 'claude', model: 'm', options },
+  )
+  const stateDir = join(root, 'state')
+  const rec = readGuard({ stateDir })
+  assert.ok(rec, '自定义占位也应写出 guard.json')
+  assert.equal(rec.placeholder, ph)
+
+  // 下一轮请求里那条自定义占位回复应被换成重问提示
+  const body = {
+    system: 's',
+    messages: [
+      { role: 'user', content: '问题' },
+      { role: 'assistant', content: [{ type: 'text', text: ph }] },
+    ],
+  }
+  await hook.onRequest(body, { protocol: 'anthropic', agent: 'claude', model: 'm', options })
+  assert.ok(body.messages[1].content[0].text.includes('重新作答'))
+})
+
+test('middleware onEvent delete：流超限放弃缓冲，回退逐事件掩码', () => {
+  const ctx = {
+    protocol: 'anthropic',
+    options: { inspect: { keywords: ['机密'.repeat(60)], guard: { action: 'delete', placeholder: 'X' } } },
+    state: {},
+  }
+  // 塞满缓冲触发 overflow（关键词很长，前面的文本不含它）
+  const big = '字'.repeat(512 * 1024 + 1)
+  assert.equal(middleware.onEvent({ type: 'content_block_delta', delta: { type: 'text_delta', text: big } }, ctx), null)
+  assert.equal(ctx.state.purgeGuard.overflow, true, '超限后应标记 overflow')
+  // 之后的文本事件走掩码：长关键词不在这段里，原样放行
+  const r = middleware.onEvent({ type: 'content_block_delta', delta: { type: 'text_delta', text: '普通文字' } }, ctx)
+  assert.equal(r, undefined)
 })
 
 test('guardHitInReply 覆盖四种协议回复形状', () => {
