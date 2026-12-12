@@ -15,6 +15,7 @@ import {
   writeGuard,
 } from '../lib/inspect.mjs'
 import {
+  guardEventEnd,
   guardHitInReply,
   guardHits,
   guardOptions,
@@ -182,6 +183,53 @@ test('middleware onEvent delete：流超限放弃缓冲，回退逐事件掩码'
   // 之后的文本事件走掩码：长关键词不在这段里，原样放行
   const r = middleware.onEvent({ type: 'content_block_delta', delta: { type: 'text_delta', text: '普通文字' } }, ctx)
   assert.equal(r, undefined)
+})
+
+test('guardEventEnd 认出 Chat/Gemini/Anthropic 各自的结束帧', () => {
+  // Chat Completions：finish_reason 在 choices[0] 上（此前认不出 → 缓冲永不 flush）
+  assert.equal(guardEventEnd({ choices: [{ delta: {}, finish_reason: 'stop' }] }), true)
+  assert.equal(guardEventEnd({ choices: [{ delta: {}, finishReason: 'stop' }] }), true)
+  // Gemini：finishReason 在 candidates[0] 上
+  assert.equal(guardEventEnd({ candidates: [{ content: { parts: [] }, finishReason: 'STOP' }] }), true)
+  // Anthropic：message_delta 带 delta.stop_reason
+  assert.equal(guardEventEnd({ type: 'message_delta', delta: { stop_reason: 'end_turn' } }), true)
+  // 原有形状不回归
+  assert.equal(guardEventEnd({ type: 'message_stop' }), true)
+  assert.equal(guardEventEnd({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }), false)
+})
+
+test('middleware onEvent delete：Chat 结束帧（choices[0].finish_reason）触发 flush', () => {
+  const ctx = {
+    protocol: 'chat',
+    options: { inspect: { keywords: ['做不了'], guard: { action: 'delete', placeholder: '[已移除]' } } },
+    state: {},
+  }
+  // begin 帧带 role: assistant、无文本槽位 → 原样放行（不被丢弃）
+  assert.equal(middleware.onEvent({ choices: [{ delta: { role: 'assistant' } }] }, ctx), undefined)
+  assert.equal(middleware.onEvent({ choices: [{ delta: { content: '今天天气不错' } }] }, ctx), null)
+  const out = middleware.onEvent({ choices: [{ delta: {}, finish_reason: 'stop' }] }, ctx)
+  assert.ok(out, 'Chat 结束帧应触发 flush')
+  assert.equal(out.delta.text, '今天天气不错', '没命中应原样补发')
+})
+
+test('middleware onEvent delete：结束帧漏认时，下一条流的开始帧兜底放行残留', () => {
+  const ctx = {
+    protocol: 'chat',
+    options: { inspect: { keywords: ['做不了'], guard: { action: 'delete', placeholder: '[已移除]' } } },
+    state: {},
+  }
+  // 流1：文本进缓冲，然后用一个完全未知的形状「结束」（guardEventEnd 认不出）
+  assert.equal(middleware.onEvent({ choices: [{ delta: { content: '这个做不了' } }] }, ctx), null)
+  assert.equal(middleware.onEvent({ unknown_end: true }, ctx), undefined)
+  assert.equal(ctx.state.purgeGuard.buffered, '这个做不了', '流1 结束后残留还在缓冲里')
+  // 流2：新回复的 message_start 应先兜底放行残留（命中 → 占位），再扣自己的文本
+  const out = middleware.onEvent({ type: 'message_start' }, ctx)
+  assert.ok(out, 'message_start 应触发残留 flush')
+  assert.equal(out.delta.text, '[已移除]', '残留命中 → 占位')
+  assert.equal(ctx.state.purgeGuard.buffered, '', '放行后缓冲清空')
+  // 流2 自己的文本正常扣住，不带流1 的残留
+  assert.equal(middleware.onEvent({ choices: [{ delta: { content: '今天天气不错' } }] }, ctx), null)
+  assert.equal(ctx.state.purgeGuard.buffered, '今天天气不错', '新缓冲只含本条回复的文本')
 })
 
 test('guardHitInReply 覆盖四种协议回复形状', () => {

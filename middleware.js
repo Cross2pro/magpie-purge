@@ -16,6 +16,7 @@ import {
   createStreamGuard,
   guardEventSlots,
   guardEventEnd,
+  guardEventBegin,
   guardHitInReply,
   guardMatcher,
   guardOptions,
@@ -92,6 +93,13 @@ export function onEvent(ev, ctx) {
       if (guardEventEnd(ev)) {
         const out = streamGuardFlush(guard)
         return out ?? undefined
+      }
+      // 新流开始（message_start / response.created / 首批候选块）：
+      // 若上一条的结束帧被漏认、缓冲还有残留，在这里放行残留，
+      // 别让上一条的尾巴拼进这一条回复里（结束帧形状认不全时的兜底）。
+      if (guard.held && guardEventBegin(ev)) {
+        const out = streamGuardFlush(guard)
+        if (out) return out // 残留放行；本事件下轮循环原样处理
       }
       // 超限放弃缓冲：回退到逐事件掩码（旧行为）
       if (guard.overflow) {
