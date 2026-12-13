@@ -384,29 +384,46 @@ export function createHook(root = here, { deadlineMs = 400, rescanMs = 30_000, w
 
   /** onInspectResponse / onInspectEvent 是绑定本实例 P 的观测包装，给回复侧导出用。 */
   function onInspectResponse(body, ctx) {
-    try {
-      recordResponse(P, body, ctx)
-    } catch {
-      /* 观测失败不影响回复 */
-    }
-    // 回复守护记账：middleware（moejs）把命中的回复换成了占位（正文以守护标记
-    // 开头，或与配置的自定义占位文案相等），这里识别出来写下命中，下一轮
-    // onRequest 据此修正上下文（重问）。
-    // replace 模式只换词、回复还有正文，不值得重问，不记。
-    // 占位文案里没有用户的关键词，记下的是这份配置的关键词表（options.inspect.keywords）。
+    // 先判定是否命中守护占位：若用户配置的自定义占位是 <think>…</think>，
+    // 观测记录需保留原文，避免 stripLeadingThink 把占位剥成空串。
+    let guarded = false
+    let custom = ''
+    let guardMatches = null
     try {
       const insp = ctx?.options?.inspect
       const g = insp?.guard
       if (g && g.action === 'delete' && Array.isArray(insp.keywords) && insp.keywords.length) {
         const text = replyText(body).trim()
-        const custom = typeof g.placeholder === 'string' && g.placeholder.trim() ? g.placeholder.trim() : ''
-        if (text.startsWith(GUARD_MARKER) || (custom && text === custom)) {
-          writeGuard(P, { at: Date.now(), matches: insp.keywords.slice(0, 8), placeholder: custom || GUARD_MARKER })
-          console.log('[purge] guard: 回复命中关键词，已替换为占位；下一轮请求将带重问提示')
+        custom = typeof g.placeholder === 'string' && g.placeholder.trim() ? g.placeholder.trim() : ''
+        if (
+          text &&
+          (text.startsWith(GUARD_MARKER) ||
+            text.endsWith(GUARD_MARKER) ||
+            (custom && (text === custom || text.endsWith(custom))))
+        ) {
+          guarded = true
+          guardMatches = insp.keywords.slice(0, 8)
         }
       }
     } catch {
-      /* 记账失败不影响回复 */
+      /* 判定失败不影响回复 */
+    }
+    try {
+      recordResponse(P, body, ctx, { keepThink: guarded })
+    } catch {
+      /* 观测失败不影响回复 */
+    }
+    // 回复守护记账：middleware（moejs）把命中的回复换成了占位（整条或流式中途截断
+    // 接上占位，以守护标记或自定义占位开头/结尾），这里识别出来写下命中，
+    // 下一轮 onRequest 据此修正上下文（重问）。
+    // replace 模式只换词、回复还有正文，不值得重问，不记。
+    if (guarded) {
+      try {
+        writeGuard(P, { at: Date.now(), matches: guardMatches, placeholder: custom || GUARD_MARKER })
+        console.log('[purge] guard: 回复命中关键词，已替换为占位；下一轮请求将带重问提示')
+      } catch {
+        /* 记账失败不影响回复 */
+      }
     }
   }
 
@@ -417,14 +434,18 @@ export function createHook(root = here, { deadlineMs = 400, rescanMs = 30_000, w
       const recorder = streamRecorderOf(ctx)
       recorder.push(ev)
       // 结束帧（各协议的收尾形状）：整条回复到此为止，落一条记录。
+      const hasStop = (v) => v !== undefined && v !== null && v !== ''
       const isEnd =
         ev.type === 'message_stop' ||
         ev.type === 'response.completed' ||
         ev.type === 'message_end' ||
         ev.type === 'chat.completed' ||
         ev.type === 'generation_stop' ||
-        ev.finishReason !== undefined ||
-        ev.finish_reason !== undefined
+        hasStop(ev.finishReason) ||
+        hasStop(ev.finish_reason) ||
+        (Array.isArray(ev.choices) && ev.choices.some((c) => c && (hasStop(c.finish_reason) || hasStop(c.finishReason)))) ||
+        (Array.isArray(ev.candidates) && ev.candidates.some((c) => c && hasStop(c.finishReason))) ||
+        (ev.type === 'message_delta' && Boolean(ev.delta) && (hasStop(ev.delta.stop_reason) || hasStop(ev.delta.stopReason)))
       if (isEnd) recorder.close(P, ctx)
     } catch {
       /* 观测失败不影响事件流 */

@@ -16,14 +16,13 @@ import {
   createStreamGuard,
   guardEventSlots,
   guardEventEnd,
-  guardEventBegin,
   guardHitInReply,
   guardMatcher,
   guardOptions,
   guardPlaceholderReply,
   guardReplaceReply,
   guardReplaceText,
-  streamGuardHold,
+  guardResponsesSummarySlots,
 } from './lib/purge-guard.mjs'
 
 export function onRequest(body, ctx) {
@@ -72,9 +71,13 @@ export function onProvider(body, ctx) {
 // options.inspect.guard: { action: 'replace'|'delete', keywords: [], placeholder?, mask? }
 // 未配置 / 关键词为空 / 配置不完整时一律原样放行。
 //
-// 流式（onEvent）：replace 模式逐事件替换命中文字（与 word-guard 同一限制：一个词
-// 被切在两个事件里看不见）；delete 模式缓冲到流结束再判定——扣住文本增量，
-// 结束帧到达时命中了发占位事件、没命中把缓冲原样补发（跨 chunk 关键词也看得见）。
+// 流式（onEvent）：
+//   - replace 模式逐事件把命中文字换成掩码（含 Responses 完成摘要事件）；
+//   - delete 模式采用「零扣留只读滑窗跨 chunk 检测 + 命中立即熔断换占位」：
+//     正常回复零扣留、零延迟原样放行，仅在 ctx.state 维护只读尾巴（最长关键词 - 1 字符）
+//     用于跨 chunk 拼接检测；一旦命中立即就地截断并接上占位，置 tripped = true 后
+//     丢弃后续纯文本增量（保留结构帧、结束帧与非文本事件原样放行，绝不占用结束帧）；
+//     Responses 协议的完成摘要事件同步替换为占位。
 // 整包（onResponse）：delete 返回占位回复（整体替换），replace 就地替换。
 
 export function onEvent(ev, ctx) {
@@ -82,42 +85,56 @@ export function onEvent(ev, ctx) {
   try {
     const g = guardOptions(ctx?.options)
     if (!g) return
-    // delete 模式：扣事件、缓冲文本、流结束再判定（缓冲器挂在 ctx.state，
-    // 每个 middleware 一个 runtime，跨事件存活）。
     if (g.action === 'delete') {
+      if (ctx && typeof ctx === 'object' && (!ctx.state || typeof ctx.state !== 'object')) ctx.state = {}
       const st = ctx?.state ?? {}
       if (!st.purgeGuard) st.purgeGuard = createStreamGuard(g)
       const guard = st.purgeGuard
-      // 结束帧：先把判定结果（缓冲或占位）作为文本事件发出，
-      // 再返回 undefined 让结束帧本身原样放行——客户端收到的顺序不变
-      if (guardEventEnd(ev)) {
-        const out = streamGuardFlush(guard)
-        return out ?? undefined
-      }
-      // 新流开始（message_start / response.created / 首批候选块）：
-      // 若上一条的结束帧被漏认、缓冲还有残留，在这里放行残留，
-      // 别让上一条的尾巴拼进这一条回复里（结束帧形状认不全时的兜底）。
-      if (guard.held && guardEventBegin(ev)) {
-        const out = streamGuardFlush(guard)
-        if (out) return out // 残留放行；本事件下轮循环原样处理
-      }
-      // 超限放弃缓冲：回退到逐事件掩码（旧行为）
-      if (guard.overflow) {
-        const re = guardMatcher(g.keywords)
-        let changed = false
-        for (const { obj, key } of guardEventSlots(ev)) {
-          if (typeof obj[key] !== 'string') continue
-          const u = guardReplaceText(obj[key], re, g.mask)
-          if (u !== obj[key]) { obj[key] = u; changed = true }
+      if (!guard) return
+
+      // OpenAI Responses 流末摘要事件（response.output_text.done / content_part.done /
+      // output_item.done / response.completed）带整段正文；命中或已熔断时同步换成占位，
+      // 保证客户端与 gatewayReply 拿到一致的占位回复。
+      const summarySlots = guardResponsesSummarySlots(ev)
+      if (summarySlots.length) {
+        let hit = guard.tripped
+        if (!hit) {
+          for (const { obj, key } of summarySlots) {
+            guard.re.lastIndex = 0
+            if (guard.re.test(obj[key])) { hit = true; break }
+          }
         }
-        return changed ? ev : undefined
+        if (!hit) return undefined
+        guard.tripped = true
+        guard.tail = ''
+        for (const { obj, key } of summarySlots) obj[key] = guard.placeholder
+        return ev
       }
-      return streamGuardHold(guard, ev)
+
+      if (guard.tripped) {
+        const slots = guardEventSlots(ev)
+        // 无文本槽位的外壳/结构/结束帧（content_block_stop / message_delta / message_stop /
+        // 空 delta 的 finish_reason 等）永远原样放行，绝不破坏流终止。
+        if (!slots.length) return undefined
+        // Chat/Gemini 末帧若同时携带文本增量与 finish_reason/finishReason，清空文本并保留结束标志。
+        if (guardEventEnd(ev)) {
+          for (const { obj, key } of slots) {
+            if (typeof obj[key] === 'string') obj[key] = ''
+          }
+          return ev
+        }
+        return null
+      }
+
+      const slots = guardEventSlots(ev)
+      if (!slots.length) return undefined
+      return streamGuardDelete(guard, ev, slots)
     }
+
     const re = guardMatcher(g.keywords)
     if (!re) return
     let changed = false
-    for (const { obj, key } of guardEventSlots(ev)) {
+    for (const { obj, key } of [...guardEventSlots(ev), ...guardResponsesSummarySlots(ev)]) {
       if (typeof obj[key] !== 'string') continue
       const u = guardReplaceText(obj[key], re, g.mask)
       if (u !== obj[key]) { obj[key] = u; changed = true }
@@ -129,25 +146,40 @@ export function onEvent(ev, ctx) {
 }
 
 /**
- * streamGuardFlush 在流结束时把缓冲放行，返回一个文本事件（或 undefined）：
- *   - 命中关键词 → 一个带占位文本的文本事件（整体替换）；
- *   - 没命中 → 把缓冲原样补发（正常回复几乎无损地放行）。
- * 返回后 onEvent 再让结束帧本身原样放行，客户端的事件顺序不变。
+ * streamGuardDelete 在未熔断时用只读滑窗拼接检测跨 chunk 关键词：
+ *   - 未命中：不改动事件，仅更新只读 tail（不扣留任何字符）；
+ *   - 命中：就地保留命中点前的安全前缀并接上 placeholder，置 tripped = true。
  */
-function streamGuardFlush(guard) {
-  const text = guard.buffered
-  guard.buffered = ''
-  guard.held = false
-  if (!text.trim()) return
-  // guard.re 是编译好的正则；guardHits 收关键词数组，这里直接用正则扫
-  guard.re.lastIndex = 0
-  const hit = guard.re.test(text)
-  if (!hit) {
-    // 没命中：把缓冲原样补发回去
-    return { type: 'content_block_delta', delta: { type: 'text_delta', text } }
+function streamGuardDelete(guard, ev, slots) {
+  let changed = false
+  for (const { obj, key } of slots) {
+    if (typeof obj[key] !== 'string') continue
+    if (guard.tripped) {
+      if (obj[key] !== '') { obj[key] = ''; changed = true }
+      continue
+    }
+    const chunk = obj[key]
+    if (!chunk) continue
+    const tailLen = guard.tail.length
+    const probe = guard.tail + chunk
+    guard.re.lastIndex = 0
+    const m = guard.re.exec(probe)
+    if (m) {
+      guard.tripped = true
+      guard.tail = ''
+      const localIdx = m.index - tailLen
+      const safePrefix = localIdx > 0 ? chunk.slice(0, localIdx) : ''
+      const hasPriorOutput = guard.hasOutput || safePrefix.length > 0
+      const sep = hasPriorOutput && !safePrefix.endsWith('\n') ? '\n' : ''
+      obj[key] = safePrefix + sep + guard.placeholder
+      guard.hasOutput = true
+      changed = true
+    } else {
+      guard.hasOutput = true
+      guard.tail = guard.keep > 0 ? probe.slice(-guard.keep) : ''
+    }
   }
-  // 命中：换成占位文本
-  return { type: 'content_block_delta', delta: { type: 'text_delta', text: guard.placeholder } }
+  return changed ? ev : undefined
 }
 
 export function onResponse(body, ctx) {

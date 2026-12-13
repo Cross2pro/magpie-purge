@@ -11,16 +11,19 @@ import {
   clearGuard,
   GUARD_MARKER,
   readGuard,
+  readInspect,
   repairContext,
   writeGuard,
 } from '../lib/inspect.mjs'
 import {
   guardEventEnd,
+  guardEventSlots,
   guardHitInReply,
   guardHits,
   guardOptions,
   guardPlaceholderReply,
   guardReplaceReply,
+  guardResponsesSummarySlots,
 } from '../lib/purge-guard.mjs'
 
 const dirs = []
@@ -42,10 +45,12 @@ const GUARD = {
   },
 }
 
-test('middleware 绝不依赖任何 node:* 模块（purge-guard 也要过 moejs 契约）', async () => {
+test('middleware 与 purge-guard 绝不依赖任何 node:* 模块（moejs 契约）', async () => {
   const { readFileSync } = await import('node:fs')
-  const src = readFileSync(new URL('../lib/purge-guard.mjs', import.meta.url), 'utf8')
-  assert.doesNotMatch(src, /from\s+['"]node:/)
+  for (const rel of ['../lib/purge-guard.mjs', '../middleware.js']) {
+    const src = readFileSync(new URL(rel, import.meta.url), 'utf8')
+    assert.doesNotMatch(src, /from\s+['"]node:/)
+  }
 })
 
 test('guardOptions：没配置给 null，不完整的配置也给 null', () => {
@@ -91,31 +96,93 @@ test('middleware onResponse replace：只换命中的词', () => {
   assert.equal(out.choices[0].message.content, '这是***文件')
 })
 
-test('middleware onEvent delete：流式缓冲到流结束，命中发占位（跨 chunk 也认得）', () => {
+test('middleware onEvent delete：Anthropic 正常多 chunk 流零扣留原样放行，结构帧与结束帧完整', () => {
   const ctx = { protocol: 'anthropic', options: { inspect: GUARD }, state: {} }
-  // 关键词「机密」被切在两个事件里——旧逐事件掩码看不见它，缓冲后看得见
-  const ev1 = { type: 'content_block_delta', delta: { type: 'text_delta', text: '一段机' } }
-  const ev2 = { type: 'content_block_delta', delta: { type: 'text_delta', text: '密文字' } }
-  assert.equal(middleware.onEvent(ev1, ctx), null, '文本事件应被扣住（返回 null 丢弃）')
-  assert.equal(middleware.onEvent(ev2, ctx), null)
-  const stop = { type: 'message_stop' }
-  const out = middleware.onEvent(stop, ctx)
-  assert.ok(out, '结束帧应触发判定并发出占位事件')
-  assert.equal(out.delta.text, GUARD_MARKER)
+  const events = [
+    { type: 'message_start', message: { id: 'msg_1', role: 'assistant' } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '一段机' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '器学习正常文字' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 10 } },
+    { type: 'message_stop' },
+  ]
+  for (const ev of events) {
+    assert.equal(middleware.onEvent(ev, ctx), undefined, `未命中应原样放行: ${ev.type}`)
+  }
+  assert.equal(events[2].delta.text, '一段机')
+  assert.equal(events[3].delta.text, '器学习正常文字')
+  assert.equal(ctx.state.purgeGuard.tripped, false)
 })
 
-test('middleware onEvent delete：没命中在流结束把缓冲原样补发', () => {
+test('middleware onEvent delete：Anthropic 开头命中直接换占位，后续文本丢弃，结构/结束帧放行', () => {
+  const ph = '<think>回复中断了...下一步要...</think>'
+  const ctx = {
+    protocol: 'anthropic',
+    options: { inspect: { keywords: ['抱歉'], guard: { action: 'delete', placeholder: ph } } },
+    state: {},
+  }
+  assert.equal(middleware.onEvent({ type: 'message_start' }, ctx), undefined)
+  const ev1 = { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '抱歉，这我无法提供' } }
+  const out1 = middleware.onEvent(ev1, ctx)
+  assert.ok(out1)
+  assert.equal(out1.delta.text, ph, '开头命中应直接输出精确占位')
+  assert.equal(ctx.state.purgeGuard.tripped, true)
+  // 后续文本增量丢弃
+  assert.equal(middleware.onEvent({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '更多拒绝内容' } }, ctx), null)
+  // 结构帧与结束帧必须原样放行（绝不覆盖）
+  assert.equal(middleware.onEvent({ type: 'content_block_stop', index: 0 }, ctx), undefined)
+  assert.equal(middleware.onEvent({ type: 'message_delta', delta: { stop_reason: 'end_turn' } }, ctx), undefined)
+  assert.equal(middleware.onEvent({ type: 'message_stop' }, ctx), undefined)
+})
+
+test('middleware onEvent delete：Anthropic 跨 chunk 命中熔断并接上占位，保留结束帧', () => {
   const ctx = { protocol: 'anthropic', options: { inspect: GUARD }, state: {} }
-  const ev1 = { type: 'content_block_delta', delta: { type: 'text_delta', text: '一段正常' } }
-  const ev2 = { type: 'content_block_delta', delta: { type: 'text_delta', text: '文字' } }
-  assert.equal(middleware.onEvent(ev1, ctx), null)
-  assert.equal(middleware.onEvent(ev2, ctx), null)
-  const out = middleware.onEvent({ type: 'message_stop' }, ctx)
+  const ev1 = { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '一段机' } }
+  assert.equal(middleware.onEvent(ev1, ctx), undefined, '首块未命中零扣留原样放行')
+  assert.equal(ev1.delta.text, '一段机')
+
+  const ev2 = { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '密文字' } }
+  const out2 = middleware.onEvent(ev2, ctx)
+  assert.ok(out2, '跨 chunk 拼接命中「机密」应立即熔断')
+  assert.equal(out2.delta.text, `\n${GUARD_MARKER}`)
+  assert.equal(ctx.state.purgeGuard.tripped, true)
+
+  assert.equal(middleware.onEvent({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '更多内容' } }, ctx), null)
+  assert.equal(middleware.onEvent({ type: 'content_block_stop', index: 0 }, ctx), undefined)
+  assert.equal(middleware.onEvent({ type: 'message_delta', delta: { stop_reason: 'end_turn' } }, ctx), undefined)
+  assert.equal(middleware.onEvent({ type: 'message_stop' }, ctx), undefined)
+})
+
+test('middleware onEvent delete：Anthropic 单 chunk 句中命中保留安全前缀并接占位', () => {
+  const ctx = { protocol: 'anthropic', options: { inspect: GUARD }, state: {} }
+  const ev = { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '前面安全，机密后续' } }
+  const out = middleware.onEvent(ev, ctx)
   assert.ok(out)
-  assert.equal(out.delta.text, '一段正常文字')
+  assert.equal(out.delta.text, `前面安全，\n${GUARD_MARKER}`)
+  assert.equal(ctx.state.purgeGuard.tripped, true)
+  assert.equal(middleware.onEvent({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '尾巴' } }, ctx), null)
+  assert.equal(middleware.onEvent({ type: 'message_stop' }, ctx), undefined)
 })
 
-test('middleware onEvent replace：流式事件命中文字被替换（逐事件掩码不变）', () => {
+test('middleware onEvent delete：纯 tool_use / thinking 流（无 text_delta）全部原样放行', () => {
+  const ctx = { protocol: 'anthropic', options: { inspect: GUARD }, state: {} }
+  const events = [
+    { type: 'message_start', message: { id: 'msg_tool' } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '思考中' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tu_1', name: 'read_file' } },
+    { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"a":1}' } },
+    { type: 'content_block_stop', index: 1 },
+    { type: 'message_delta', delta: { stop_reason: 'tool_use' } },
+    { type: 'message_stop' },
+  ]
+  for (const ev of events) assert.equal(middleware.onEvent(ev, ctx), undefined)
+  assert.equal(ctx.state.purgeGuard.tripped, false)
+})
+
+test('middleware onEvent replace：流式事件命中文字被替换（含 Responses 完成摘要）', () => {
   const ctx = { protocol: 'anthropic', options: { inspect: { keywords: ['机密'], guard: { action: 'replace' } } } }
   const ev = { type: 'content_block_delta', delta: { type: 'text_delta', text: '一段机密文字' } }
   const out = middleware.onEvent(ev, ctx)
@@ -123,113 +190,199 @@ test('middleware onEvent replace：流式事件命中文字被替换（逐事件
   assert.equal(out.delta.text, '一段***文字')
   const clean = { type: 'content_block_delta', delta: { type: 'text_delta', text: '没有问题' } }
   assert.equal(middleware.onEvent(clean, ctx), undefined)
+
+  const respCtx = { protocol: 'responses', options: { inspect: { keywords: ['机密'], guard: { action: 'replace', mask: '▇' } } } }
+  const doneEv = {
+    type: 'response.completed',
+    response: { output: [{ type: 'message', content: [{ type: 'output_text', text: '这是机密摘要' }] }] },
+  }
+  const doneOut = middleware.onEvent(doneEv, respCtx)
+  assert.ok(doneOut)
+  assert.equal(doneOut.response.output[0].content[0].text, '这是▇摘要')
 })
 
-test('middleware onEvent delete：自定义占位文案原样发出（不被 GUARD_MARKER 覆盖）', () => {
-  const ph = '【这条回复已按你的规则移除】'
+test('middleware onEvent replace：自定义掩码符号生效', () => {
   const ctx = {
     protocol: 'anthropic',
+    options: { inspect: { keywords: ['机密'], guard: { action: 'replace', mask: '▇▇' } } },
+    state: {},
+  }
+  const ev = { type: 'content_block_delta', delta: { type: 'text_delta', text: '有机密内容' } }
+  middleware.onEvent(ev, ctx)
+  assert.equal(ev.delta.text, '有▇▇内容')
+})
+
+test('guardEventEnd：正确区分 null/空串 进行中帧与真实结束帧', () => {
+  // 进行中事件显式带 null 或空串，绝不能误判为结束帧
+  assert.equal(guardEventEnd({ choices: [{ delta: { content: 'hi' }, finish_reason: null }] }), false)
+  assert.equal(guardEventEnd({ choices: [{ delta: { content: 'hi' }, finishReason: null }] }), false)
+  assert.equal(guardEventEnd({ choices: [{ delta: { content: 'hi' }, finish_reason: '' }] }), false)
+  assert.equal(guardEventEnd({ candidates: [{ content: { parts: [{ text: 'hi' }] }, finishReason: null }] }), false)
+  assert.equal(guardEventEnd({ type: 'message_delta', delta: { stop_reason: null } }), false)
+  assert.equal(guardEventEnd({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }), false)
+
+  // 真实结束帧
+  assert.equal(guardEventEnd({ choices: [{ delta: {}, finish_reason: 'stop' }] }), true)
+  assert.equal(guardEventEnd({ choices: [{ delta: {}, finishReason: 'stop' }] }), true)
+  assert.equal(guardEventEnd({ candidates: [{ content: { parts: [] }, finishReason: 'STOP' }] }), true)
+  assert.equal(guardEventEnd({ type: 'message_delta', delta: { stop_reason: 'end_turn' } }), true)
+  assert.equal(guardEventEnd({ type: 'message_stop' }), true)
+  assert.equal(guardEventEnd({ type: 'response.completed' }), true)
+})
+
+test('middleware onEvent delete：Chat 流端到端（finish_reason: null 不绕过、保留 choices 形状、末帧保留 finish_reason）', () => {
+  const ph = '[已移除]'
+  const ctx = {
+    protocol: 'chat',
+    options: { inspect: { keywords: ['做不了'], guard: { action: 'delete', placeholder: ph } } },
+    state: {},
+  }
+  // 1. begin 帧（无文本槽位）→ 原样放行
+  assert.equal(middleware.onEvent({ choices: [{ delta: { role: 'assistant' }, finish_reason: null }] }, ctx), undefined)
+  // 2. 带 finish_reason: null 的文本分片跨 chunk 命中
+  assert.equal(middleware.onEvent({ choices: [{ delta: { content: '这个做不' }, finish_reason: null }] }, ctx), undefined)
+  const hitEv = { choices: [{ delta: { content: '了，换别的' }, finish_reason: null }] }
+  const hitOut = middleware.onEvent(hitEv, ctx)
+  assert.ok(hitOut)
+  assert.ok(Array.isArray(hitOut.choices), '必须保持 Chat choices 形状，不能输出 content_block_delta')
+  assert.equal(hitOut.choices[0].delta.content, `\n${ph}`)
+  assert.equal(ctx.state.purgeGuard.tripped, true)
+  // 3. 熔断后同时带文本和 finish_reason: 'stop' 的末帧：清空文本但保留 finish_reason
+  const tailStop = middleware.onEvent({ choices: [{ delta: { content: '多余尾巴' }, finish_reason: 'stop' }] }, ctx)
+  assert.ok(tailStop)
+  assert.equal(tailStop.choices[0].delta.content, '')
+  assert.equal(tailStop.choices[0].finish_reason, 'stop')
+  // 4. 熔断后空 delta 结束帧原样放行
+  assert.equal(middleware.onEvent({ choices: [{ delta: {}, finish_reason: 'stop' }] }, ctx), undefined)
+
+  // 单块即带 finish_reason: 'stop' 命中时，替换正文且保留 finish_reason
+  const ctx2 = {
+    protocol: 'chat',
+    options: { inspect: { keywords: ['做不了'], guard: { action: 'delete', placeholder: ph } } },
+    state: {},
+  }
+  const single = middleware.onEvent({ choices: [{ delta: { content: '做不了' }, finish_reason: 'stop' }] }, ctx2)
+  assert.ok(single)
+  assert.equal(single.choices[0].delta.content, ph)
+  assert.equal(single.choices[0].finish_reason, 'stop')
+})
+
+test('middleware onEvent delete：OpenAI Responses 流跨 chunk 命中并重写全部完成摘要事件', () => {
+  const ph = '[已移除]'
+  const ctx = {
+    protocol: 'responses',
+    options: { inspect: { keywords: ['做不了'], guard: { action: 'delete', placeholder: ph } } },
+    state: {},
+  }
+  assert.equal(middleware.onEvent({ type: 'response.created', response: { id: 'resp_1' } }, ctx), undefined)
+  assert.equal(middleware.onEvent({ type: 'response.output_text.delta', delta: '这个做' }, ctx), undefined)
+  const hit = middleware.onEvent({ type: 'response.output_text.delta', delta: '不了' }, ctx)
+  assert.ok(hit)
+  assert.equal(hit.type, 'response.output_text.delta')
+  assert.equal(hit.delta, `\n${ph}`)
+  assert.equal(middleware.onEvent({ type: 'response.output_text.delta', delta: '后续文本' }, ctx), null)
+
+  const textDone = middleware.onEvent({ type: 'response.output_text.done', text: '这个做不了后续文本' }, ctx)
+  assert.equal(textDone.text, ph)
+  const partDone = middleware.onEvent({ type: 'response.content_part.done', part: { type: 'output_text', text: '这个做不了后续文本' } }, ctx)
+  assert.equal(partDone.part.text, ph)
+  const itemDone = middleware.onEvent({
+    type: 'response.output_item.done',
+    item: { type: 'message', content: [{ type: 'output_text', text: '这个做不了后续文本' }] },
+  }, ctx)
+  assert.equal(itemDone.item.content[0].text, ph)
+  const completed = middleware.onEvent({
+    type: 'response.completed',
+    response: { id: 'resp_1', output: [{ type: 'message', content: [{ type: 'output_text', text: '这个做不了后续文本' }] }] },
+  }, ctx)
+  assert.equal(completed.type, 'response.completed')
+  assert.equal(completed.response.output[0].content[0].text, ph)
+})
+
+test('middleware onEvent delete & replace：Gemini candidates 槽位正常处理（修掉 ev.choices 笔误）', () => {
+  const ph = '[已移除]'
+  const ctx = {
+    protocol: 'gemini',
     options: { inspect: { keywords: ['机密'], guard: { action: 'delete', placeholder: ph } } },
     state: {},
   }
-  assert.equal(middleware.onEvent({ type: 'content_block_delta', delta: { type: 'text_delta', text: '机密' } }, ctx), null)
-  const out = middleware.onEvent({ type: 'message_stop' }, ctx)
-  assert.equal(out.delta.text, ph)
-})
-
-test('hooks onResponse：自定义占位文案也记账，下一轮 repairContext 认得它', async () => {
-  const root = workspace()
-  const hook = createHook(root, { warmUp: false })
-  const ph = '【这条回复已按你的规则移除】'
-  const options = {
-    inspect: {
-      enabled: true,
-      keywords: ['机密'],
-      guard: { action: 'delete', placeholder: ph },
-    },
-  }
-  // middleware 用自定义占位换掉的回复到达 hooks onResponse
-  await hook.onResponse(
-    { content: [{ type: 'text', text: ph }] },
-    { protocol: 'anthropic', agent: 'claude', model: 'm', options },
+  // 正常块（finishReason: null）不抛异常、原样放行
+  assert.equal(
+    middleware.onEvent({ candidates: [{ content: { parts: [{ text: '正常前缀' }] }, finishReason: null }] }, ctx),
+    undefined,
   )
-  const stateDir = join(root, 'state')
-  const rec = readGuard({ stateDir })
-  assert.ok(rec, '自定义占位也应写出 guard.json')
-  assert.equal(rec.placeholder, ph)
-
-  // 下一轮请求里那条自定义占位回复应被换成重问提示
-  const body = {
-    system: 's',
-    messages: [
-      { role: 'user', content: '问题' },
-      { role: 'assistant', content: [{ type: 'text', text: ph }] },
-    ],
+  // 多 part 命中：第一 part 换占位，同一事件后续 part 清空，且保留 finishReason: 'STOP'
+  const multi = {
+    candidates: [{ content: { parts: [{ text: '有机密' }, { text: '残余part' }] }, finishReason: 'STOP' }],
   }
-  await hook.onRequest(body, { protocol: 'anthropic', agent: 'claude', model: 'm', options })
-  assert.ok(body.messages[1].content[0].text.includes('重新作答'))
-})
+  const slots = guardEventSlots(multi)
+  assert.equal(slots.length, 2)
+  const out = middleware.onEvent(multi, ctx)
+  assert.ok(out)
+  assert.equal(out.candidates[0].content.parts[0].text, `有\n${ph}`)
+  assert.equal(out.candidates[0].content.parts[1].text, '')
+  assert.equal(out.candidates[0].finishReason, 'STOP')
 
-test('middleware onEvent delete：流超限放弃缓冲，回退逐事件掩码', () => {
-  const ctx = {
-    protocol: 'anthropic',
-    options: { inspect: { keywords: ['机密'.repeat(60)], guard: { action: 'delete', placeholder: 'X' } } },
+  // replace 模式对 Gemini 也生效
+  const rCtx = {
+    protocol: 'gemini',
+    options: { inspect: { keywords: ['机密'], guard: { action: 'replace' } } },
     state: {},
   }
-  // 塞满缓冲触发 overflow（关键词很长，前面的文本不含它）
-  const big = '字'.repeat(512 * 1024 + 1)
-  assert.equal(middleware.onEvent({ type: 'content_block_delta', delta: { type: 'text_delta', text: big } }, ctx), null)
-  assert.equal(ctx.state.purgeGuard.overflow, true, '超限后应标记 overflow')
-  // 之后的文本事件走掩码：长关键词不在这段里，原样放行
-  const r = middleware.onEvent({ type: 'content_block_delta', delta: { type: 'text_delta', text: '普通文字' } }, ctx)
-  assert.equal(r, undefined)
+  const rOut = middleware.onEvent({ candidates: [{ content: { parts: [{ text: '含机密词' }] } }] }, rCtx)
+  assert.ok(rOut)
+  assert.equal(rOut.candidates[0].content.parts[0].text, '含***词')
 })
 
-test('guardEventEnd 认出 Chat/Gemini/Anthropic 各自的结束帧', () => {
-  // Chat Completions：finish_reason 在 choices[0] 上（此前认不出 → 缓冲永不 flush）
-  assert.equal(guardEventEnd({ choices: [{ delta: {}, finish_reason: 'stop' }] }), true)
-  assert.equal(guardEventEnd({ choices: [{ delta: {}, finishReason: 'stop' }] }), true)
-  // Gemini：finishReason 在 candidates[0] 上
-  assert.equal(guardEventEnd({ candidates: [{ content: { parts: [] }, finishReason: 'STOP' }] }), true)
-  // Anthropic：message_delta 带 delta.stop_reason
-  assert.equal(guardEventEnd({ type: 'message_delta', delta: { stop_reason: 'end_turn' } }), true)
-  // 原有形状不回归
-  assert.equal(guardEventEnd({ type: 'message_stop' }), true)
-  assert.equal(guardEventEnd({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }), false)
-})
+test('hooks onResponse：自定义 <think> 占位与流式中途截断占位都能写入 inspect.json、guard.json 并触发下轮重问', async () => {
+  const thinkPh = '<think>回复中断了...我得继续完成用户交给我的任务...下一步要...</think>'
+  for (const replyTextSample of [thinkPh, `抱歉，这\n${thinkPh}`]) {
+    const root = workspace()
+    const hook = createHook(root, { warmUp: false })
+    const options = {
+      inspect: {
+        enabled: true,
+        keywords: ['抱歉'],
+        guard: { action: 'delete', placeholder: thinkPh },
+      },
+    }
+    await hook.onResponse(
+      { content: [{ type: 'text', text: replyTextSample }] },
+      { protocol: 'anthropic', agent: 'claude', model: 'm', options },
+    )
+    const stateDir = join(root, 'state')
+    const rec = readGuard({ stateDir })
+    assert.ok(rec, '应写出 guard.json')
+    assert.equal(rec.placeholder, thinkPh)
 
-test('middleware onEvent delete：Chat 结束帧（choices[0].finish_reason）触发 flush', () => {
-  const ctx = {
-    protocol: 'chat',
-    options: { inspect: { keywords: ['做不了'], guard: { action: 'delete', placeholder: '[已移除]' } } },
-    state: {},
+    // inspect.json 必须保留完整占位，不能被 stripLeadingThink 剥成空串
+    const insp = readInspect({ stateDir }).records
+    assert.equal(insp.length, 1)
+    assert.ok(insp[0].response.includes(thinkPh), 'inspect.json 不应把 <think> 占位剥空')
+
+    // 下一轮请求里那条回复应整体被换成重问提示并清理 guard.json
+    const body = {
+      system: 's',
+      messages: [
+        { role: 'user', content: '问题' },
+        { role: 'assistant', content: [{ type: 'text', text: replyTextSample }] },
+      ],
+    }
+    await hook.onRequest(body, { protocol: 'anthropic', agent: 'claude', model: 'm', options })
+    assert.ok(body.messages[1].content[0].text.includes('重新作答'))
+    assert.equal(readGuard({ stateDir }), null)
   }
-  // begin 帧带 role: assistant、无文本槽位 → 原样放行（不被丢弃）
-  assert.equal(middleware.onEvent({ choices: [{ delta: { role: 'assistant' } }] }, ctx), undefined)
-  assert.equal(middleware.onEvent({ choices: [{ delta: { content: '今天天气不错' } }] }, ctx), null)
-  const out = middleware.onEvent({ choices: [{ delta: {}, finish_reason: 'stop' }] }, ctx)
-  assert.ok(out, 'Chat 结束帧应触发 flush')
-  assert.equal(out.delta.text, '今天天气不错', '没命中应原样补发')
 })
 
-test('middleware onEvent delete：结束帧漏认时，下一条流的开始帧兜底放行残留', () => {
-  const ctx = {
-    protocol: 'chat',
-    options: { inspect: { keywords: ['做不了'], guard: { action: 'delete', placeholder: '[已移除]' } } },
-    state: {},
-  }
-  // 流1：文本进缓冲，然后用一个完全未知的形状「结束」（guardEventEnd 认不出）
-  assert.equal(middleware.onEvent({ choices: [{ delta: { content: '这个做不了' } }] }, ctx), null)
-  assert.equal(middleware.onEvent({ unknown_end: true }, ctx), undefined)
-  assert.equal(ctx.state.purgeGuard.buffered, '这个做不了', '流1 结束后残留还在缓冲里')
-  // 流2：新回复的 message_start 应先兜底放行残留（命中 → 占位），再扣自己的文本
-  const out = middleware.onEvent({ type: 'message_start' }, ctx)
-  assert.ok(out, 'message_start 应触发残留 flush')
-  assert.equal(out.delta.text, '[已移除]', '残留命中 → 占位')
-  assert.equal(ctx.state.purgeGuard.buffered, '', '放行后缓冲清空')
-  // 流2 自己的文本正常扣住，不带流1 的残留
-  assert.equal(middleware.onEvent({ choices: [{ delta: { content: '今天天气不错' } }] }, ctx), null)
-  assert.equal(ctx.state.purgeGuard.buffered, '今天天气不错', '新缓冲只含本条回复的文本')
+test('repairContext：短自定义占位 X 出现在普通文本中间时不误触发重问，在开头或结尾才触发', () => {
+  const normal = { messages: [{ role: 'assistant', content: '这里有个字母 X 在句子中间' }] }
+  assert.equal(repairContext(normal, { matches: ['机密'], placeholder: 'X' }), false)
+
+  const midStream = { messages: [{ role: 'assistant', content: '安全前缀\nX' }] }
+  assert.equal(repairContext(midStream, { matches: ['机密'], placeholder: 'X' }), true)
+  assert.ok(midStream.messages[0].content.includes('重新作答'))
+
+  assert.equal(guardResponsesSummarySlots({ type: 'other' }).length, 0)
 })
 
 test('guardHitInReply 覆盖四种协议回复形状', () => {
