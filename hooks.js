@@ -19,6 +19,7 @@ import { PENDING_KEY, decideRequest } from './lib/routing.mjs'
 import { ensurePaths, loadCatalog, ownOptions, sync } from './lib/state.mjs'
 import { appendRoutingTrace } from './lib/topology.mjs'
 import { appendInspect, clearGuard, markLastRequest, matchKeywords, normalizeInspectOptions, readGuard, repairContext, requestText, writeGuard, GUARD_MARKER } from './lib/inspect.mjs'
+import { guardSkipRequest } from './lib/purge-guard.mjs'
 import { createStreamStripper, looksLikeRefusal, replyText, streamSlots, stripLeadingThink, stripThinkInPlace } from './lib/response.mjs'
 import { recordResponse, streamRecorderOf } from './lib/inspect-stream.mjs'
 
@@ -225,20 +226,35 @@ export function createHook(root = here, { deadlineMs = 400, rescanMs = 30_000, w
         })
         if (ctx?.state && typeof ctx.state === 'object') ctx.state.purgeInspectInjected = false
       }
-      // 回复守护的「下一轮修正」：上一次回复命中被删（guard.json 有记录），
-      // 这里把上下文里那条占位回复换成重问提示，然后清掉记录（一次命中修一次）。
-      // 在观测记录之后、路由判断之前：不管注入开不开，上下文修正都该生效。
-      try {
-        const prior = readGuard(P)
-        if (prior && repairContext(body, prior)) {
-          clearGuard(P)
-          console.log(`[purge] guard: 上一轮命中（${prior.matches.join('、')}）的回复已替换为重问提示`)
-        } else if (prior) {
-          // 请求里已经没有那条占位回复了（客户端自己删了/开了新会话）：记录过期，清掉
-          clearGuard(P)
+      // 回复守护的「下一轮修正」：
+      //   - 后台辅助请求（会话标题生成、json_schema/json_object、subagent）跳过守护，且绝不清空 guard.json；
+      //   - 同一会话（或未记录 session）的主对话命中 guard.json 时，替换为重问提示并消费 guard.json；
+      //   - 不再因为当前请求未命中就盲目清 guard.json（过期改由 readGuard 按 GUARD_TTL_MS 清理），
+      //     同时兜底检查最后一条 assistant 回复是否仍以占位结尾，防止并发请求覆盖后漏修。
+      const skipGuard = guardSkipRequest(body) || ctx?.kind === 'subagent'
+      if (skipGuard && ctx?.state && typeof ctx.state === 'object') ctx.state.purgeGuardSkip = true
+      if (!skipGuard) {
+        try {
+          const prior = readGuard(P)
+          const sameSession = !prior?.session || !ctx?.session || prior.session === ctx.session
+          if (prior && sameSession && repairContext(body, prior)) {
+            clearGuard(P)
+            console.log(`[purge] guard: 上一轮命中（${prior.matches.join('、')}）的回复已替换为重问提示`)
+          } else {
+            const insp = options?.inspect
+            const g = insp?.guard
+            if (g && g.action === 'delete' && Array.isArray(insp.keywords) && insp.keywords.length) {
+              const custom = typeof g.placeholder === 'string' && g.placeholder.trim() ? g.placeholder.trim() : ''
+              const fallbackRec = { matches: insp.keywords.slice(0, 8), placeholder: custom || GUARD_MARKER }
+              if (repairContext(body, fallbackRec, { lastAssistantOnly: true })) {
+                if (prior && sameSession) clearGuard(P)
+                console.log('[purge] guard: 识别到上一轮占位回复，已替换为重问提示')
+              }
+            }
+          }
+        } catch {
+          /* 修正失败不影响请求 */
         }
-      } catch {
-        /* 修正失败不影响请求 */
       }
       const reqGroup = ctx?.group || ctx?.groupRef || ''
       const decision = decideRequest({ options, agent: ctx?.agent || '', model: reqModel, group: reqGroup })
@@ -390,26 +406,28 @@ export function createHook(root = here, { deadlineMs = 400, rescanMs = 30_000, w
     let custom = ''
     let guardMatches = null
     try {
-      const insp = ctx?.options?.inspect
-      const g = insp?.guard
-      if (g && g.action === 'delete' && Array.isArray(insp.keywords) && insp.keywords.length) {
-        const text = replyText(body).trim()
-        custom = typeof g.placeholder === 'string' && g.placeholder.trim() ? g.placeholder.trim() : ''
-        if (
-          text &&
-          (text.startsWith(GUARD_MARKER) ||
-            text.endsWith(GUARD_MARKER) ||
-            (custom && (text === custom || text.endsWith(custom))))
-        ) {
-          guarded = true
-          guardMatches = insp.keywords.slice(0, 8)
+      if (!ctx?.state?.purgeGuardSkip) {
+        const insp = ctx?.options?.inspect
+        const g = insp?.guard
+        if (g && g.action === 'delete' && Array.isArray(insp.keywords) && insp.keywords.length) {
+          const text = replyText(body).trim()
+          custom = typeof g.placeholder === 'string' && g.placeholder.trim() ? g.placeholder.trim() : ''
+          if (
+            text &&
+            (text.startsWith(GUARD_MARKER) ||
+              text.endsWith(GUARD_MARKER) ||
+              (custom && (text === custom || text.endsWith(custom))))
+          ) {
+            guarded = true
+            guardMatches = insp.keywords.slice(0, 8)
+          }
         }
       }
     } catch {
       /* 判定失败不影响回复 */
     }
     try {
-      recordResponse(P, body, ctx, { keepThink: guarded })
+      recordResponse(P, body, ctx, { keepThink: guarded, guarded })
     } catch {
       /* 观测失败不影响回复 */
     }
@@ -419,7 +437,12 @@ export function createHook(root = here, { deadlineMs = 400, rescanMs = 30_000, w
     // replace 模式只换词、回复还有正文，不值得重问，不记。
     if (guarded) {
       try {
-        writeGuard(P, { at: Date.now(), matches: guardMatches, placeholder: custom || GUARD_MARKER })
+        writeGuard(P, {
+          at: Date.now(),
+          matches: guardMatches,
+          placeholder: custom || GUARD_MARKER,
+          session: ctx?.session || '',
+        })
         console.log('[purge] guard: 回复命中关键词，已替换为占位；下一轮请求将带重问提示')
       } catch {
         /* 记账失败不影响回复 */

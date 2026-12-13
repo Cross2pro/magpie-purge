@@ -23,10 +23,17 @@ import {
   guardReplaceReply,
   guardReplaceText,
   guardResponsesSummarySlots,
+  guardSkipRequest,
 } from './lib/purge-guard.mjs'
 
 export function onRequest(body, ctx) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return
+  if (guardSkipRequest(body)) {
+    if (ctx && typeof ctx === 'object') {
+      if (!ctx.state || typeof ctx.state !== 'object') ctx.state = {}
+      ctx.state.purgeGuardSkip = true
+    }
+  }
   if (!Object.prototype.hasOwnProperty.call(body, PENDING_KEY)) return
 
   const pending = body[PENDING_KEY]
@@ -83,6 +90,7 @@ export function onProvider(body, ctx) {
 export function onEvent(ev, ctx) {
   if (!ev || typeof ev !== 'object') return
   try {
+    if (ctx?.state?.purgeGuardSkip) return
     const g = guardOptions(ctx?.options)
     if (!g) return
     if (g.action === 'delete') {
@@ -185,6 +193,7 @@ function streamGuardDelete(guard, ev, slots) {
 export function onResponse(body, ctx) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return
   try {
+    if (ctx?.state?.purgeGuardSkip) return
     const g = guardOptions(ctx?.options)
     if (!g) return
     // 失败的回复（4xx/5xx）没有需要守护的内容
